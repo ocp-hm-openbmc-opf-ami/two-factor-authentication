@@ -3,6 +3,7 @@
 
 #include <WebTwoFactorAuthentication.hpp>
 #include <sdbusplus/bus.hpp>
+#include <sdbusplus/bus/match.hpp>
 #include <sdbusplus/sdbus.hpp>
 #include <sdbusplus/server/manager.hpp>
 #include <sdbusplus/server/object.hpp>
@@ -57,9 +58,52 @@ class TwoFactorAuthImp : IfcBase
      */
     TwoFactorAuthImp(sdbusplus::bus_t& bus, const char* path) :
         sdbusplus::xyz::openbmc_project::TwoFactorAuthentication::server::
-            WebTwoFactorAuthentication(bus, path)
+            WebTwoFactorAuthentication(bus, path),
+        userMgrRestartMatch(
+            bus, sdbusplus::bus::match::rules::nameOwnerChanged(userService),
+            [this](sdbusplus::message_t& m) {
+                try
+                {
+                    std::string name, oldOwner, newOwner;
+                    m.read(name, oldOwner, newOwner);
+                    if (!newOwner.empty())
+                    {
+                        // phosphor-user-manager just (re)claimed its dbus name,
+                        // meaning it started as a brand new process with
+                        // TwoFacEnableStatus reset back to its in-memory
+                        // default. Re-derive the real status from the users who
+                        // still have a 2FA secret on disk.
+                        if (!restoreTwoFactorStatus())
+                        {
+                            std::cerr << "Failed to fully restore 2FA status "
+                                         "after user-manager restart"
+                                      << std::endl;
+                        }
+                    }
+                }
+                catch (const std::exception& e)
+                {
+                    std::cerr << "Failed to restore 2FA status after "
+                                 "user-manager restart: "
+                              << e.what() << std::endl;
+                }
+                catch (...)
+                {
+                    std::cerr << "Unknown exception while restoring 2FA status "
+                                 "after user-manager restart"
+                              << std::endl;
+                }
+            })
     {
-        // set
+        // Also restore once at our own startup, in case
+        // phosphor-user-manager is already up when we (re)start (e.g.
+        // after a BMC reboot or factory default, where boot order
+        // between the two services isn't guaranteed).
+        if (!restoreTwoFactorStatus())
+        {
+            std::cerr << "Failed to fully restore 2FA status at startup"
+                      << std::endl;
+        }
     }
 
     /** @Enable and Disable 2FA with respect to the received user name and
@@ -203,6 +247,99 @@ class TwoFactorAuthImp : IfcBase
     }
 
   private:
+    /** @brief Match that fires whenever xyz.openbmc_project.User.Manager's
+     * dbus name gets a new owner (e.g. phosphor-user-manager restarts).
+     * Used to re-sync TwoFacEnableStatus, which is only held in that
+     * process's memory and resets to default on every restart.
+     */
+    sdbusplus::bus::match_t userMgrRestartMatch;
+
+    /** @brief Re-derive TwoFacEnableStatus from any user whose 2FA secret
+     * still exists on disk under SECRET_PATH, and push it back to
+     * phosphor-user-manager. Needed because TwoFacEnableStatus is only an
+     * in-memory property there and resets to default on every restart.
+     *  @param[return] bool - true if the scan completed without a
+     *   filesystem/dbus error (including the case where there was nothing
+     *   to restore), false if a genuine error was hit while scanning or
+     *   restoring, so the caller can log/handle the failure.
+     */
+    bool restoreTwoFactorStatus()
+    {
+        // Must not throw: this can run inside sdbusplus's 'noexcept'
+        // NameOwnerChanged callback, where an escaping exception calls
+        // std::terminate(). Hence the error_code overloads below, plus
+        // this try/catch as defense in depth.
+        bool success = true;
+        try
+        {
+            std::error_code ec;
+            std::string channelDir =
+                std::string(SECRET_PATH) + "ch" +
+                std::to_string(AMI_2FA_CHANNEL_SUPPORT) + "/";
+
+            bool channelDirExists = fs::exists(channelDir, ec);
+            if (!channelDirExists || ec)
+            {
+                // ec set means a real error (e.g. permission denied);
+                // ec clear just means nothing has ever enabled 2FA here,
+                // which is not a failure.
+                return !ec;
+            }
+
+            fs::directory_iterator it(channelDir, ec);
+            if (ec)
+            {
+                return false;
+            }
+            fs::directory_iterator end;
+
+            for (; it != end; it.increment(ec))
+            {
+                if (ec)
+                {
+                    success = false;
+                    break;
+                }
+
+                bool isDir = it->is_directory(ec);
+                if (!isDir || ec)
+                {
+                    if (ec)
+                    {
+                        success = false;
+                    }
+                    continue;
+                }
+
+                std::string secretFile = it->path().string() + SECRET;
+                bool hasSecret = fs::exists(secretFile, ec);
+                if (ec || !hasSecret)
+                {
+                    if (ec)
+                    {
+                        success = false;
+                    }
+                    continue;
+                }
+
+                std::string userName = it->path().filename().string();
+                std::string userObj =
+                    std::string("/xyz/openbmc_project/user/") + userName;
+                DbusUserPropVariant variant = true;
+
+                setDbusProperty(userService, userObj, userAttriIntf,
+                                "TwoFacEnableStatus", variant);
+            }
+        }
+        catch (const std::exception& e)
+        {
+            std::cerr << "Error in restoreTwoFactorStatus: " << e.what()
+                      << std::endl;
+            success = false;
+        }
+        return success;
+    }
+
     /** @brief Trigger PAM 2FA PAM module and Validate received OTP against
      * user.
      *  @param[in] service - service path for particular dbus call.
